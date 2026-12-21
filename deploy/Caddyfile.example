@@ -1,0 +1,4 @@
+# Caddy 会自动申请证书，并原样传递 Host 和 WebSocket 升级请求。
+proxy.example.com {
+	reverse_proxy 127.0.0.1:8080
+}

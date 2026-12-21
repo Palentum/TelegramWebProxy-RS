@@ -1,0 +1,39 @@
+use std::io::IsTerminal;
+
+use anyhow::Context;
+use axum::serve::ListenerExt;
+use telegram_webproxy::{config::Config, http, upstream::Upstream};
+use tokio::{
+    net::TcpListener,
+    signal::unix::{SignalKind, signal},
+};
+use tracing_subscriber::EnvFilter;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with_ansi(std::io::stdout().is_terminal())
+        .init();
+
+    let config = Config::from_env()?;
+    let listener = TcpListener::bind(config.listen)
+        .await
+        .with_context(|| format!("无法监听 {}", config.listen))?;
+    tracing::info!(listen = %listener.local_addr()?, "服务已启动");
+
+    let listener = listener.tap_io(|stream| {
+        let _ = stream.set_nodelay(true);
+    });
+    let mut terminate = signal(SignalKind::terminate())?;
+    axum::serve(listener, http::router(&config, Upstream::telegram()))
+        .with_graceful_shutdown(async move {
+            tokio::select! {
+                _ = terminate.recv() => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+            tracing::info!("收到退出信号");
+        })
+        .await?;
+    Ok(())
+}
