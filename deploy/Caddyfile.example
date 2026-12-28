@@ -1,4 +1,32 @@
-# Caddy 会自动申请证书，并原样传递 Host 和 WebSocket 升级请求。
-proxy.example.com {
+# Caddy 会自动申请证书、启用 HTTP/2 并把 HTTP 跳转到 HTTPS，也会原样传递 Host 和
+# WebSocket 升级请求。用 IP 或其他域名访问时没有匹配的证书，握手会失败。
+#
+# 域名会随证书公开（证书透明度日志），不要包含 tg、proxy、vpn 等字样。
+{
+	# 请求地址中带有 bridge 签名，不能写入日志
+	log {
+		format filter {
+			request>uri query {
+				delete bridge
+			}
+		}
+	}
+}
+
+www.example.com {
+	# 反向代理会在响应中加上 Via，去掉后与 Caddy 直接提供的网站一致
+	header -Via
 	reverse_proxy 127.0.0.1:8080
+}
+
+# 伪装网站，对应 FALLBACK_UPSTREAM。只监听本机，由 telegram-webproxy 把请求转发过来。
+# 目录中应有完整的网站，至少包括 index.html、404.html、favicon.ico 和 robots.txt。
+http://:8081 {
+	bind 127.0.0.1
+	root /var/www/site
+	file_server
+	handle_errors 404 {
+		rewrite /404.html
+		file_server
+	}
 }

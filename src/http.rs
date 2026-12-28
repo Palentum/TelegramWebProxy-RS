@@ -1,100 +1,111 @@
-//! HTTP 路由。除下列接口外，任何不符合要求的请求都返回空的 404。
+//! HTTP 路由。不符合要求的请求一律交给伪装站点，与访问不存在的接口没有区别。
 
 use std::sync::Arc;
 
 use axum::{
     Router,
-    body::Bytes,
-    extract::{
-        DefaultBodyLimit, State, WebSocketUpgrade, rejection::BytesRejection,
-        ws::rejection::WebSocketUpgradeRejection,
-    },
+    body::{Body, Bytes, to_bytes},
+    extract::{Request, State, WebSocketUpgrade, ws::rejection::WebSocketUpgradeRejection},
     http::{
-        HeaderMap, Method, StatusCode, Uri,
+        HeaderMap, HeaderName, Method, StatusCode,
         header::{
-            AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST, ORIGIN,
-            REFERRER_POLICY, SEC_WEBSOCKET_PROTOCOL, X_CONTENT_TYPE_OPTIONS,
+            AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE,
+            HOST, ORIGIN, REFERRER_POLICY, SEC_WEBSOCKET_PROTOCOL, X_CONTENT_TYPE_OPTIONS,
         },
     },
     response::{IntoResponse, Response},
-    routing::any,
+    routing::{any, get},
 };
+use bytes::BytesMut;
 
 use crate::{
     auth::{Auth, TokenKind, now},
     config::Config,
-    frame,
+    fallback::Fallback,
+    frame::{self, Frame},
     lease::{Leases, Rejection},
-    page, session,
+    link, page, session,
     upstream::{READ_BUFFER, Upstream},
 };
 
-const HTML: &str = "text/html; charset=utf-8";
-const PLACEHOLDER: &str = "<!doctype html><meta charset=\"utf-8\"><title>Connection</title>";
+const LINK_PROTOCOL: &str = "events.v1";
 const LANE_PROTOCOL: &str = "tproxy-lane-v1";
+const OCTET_STREAM: &str = "application/octet-stream";
+const BINARY_HEADERS: [(HeaderName, &str); 2] =
+    [(CONTENT_TYPE, OCTET_STREAM), (CACHE_CONTROL, "no-store")];
 /// 创建 session 时客户端发送的固定握手帧：类型 0x10，长度 1，协议版本 1。
 const HELLO: [u8; 9] = [0x10, 0, 0, 0, 0, 0, 0, 1, 1];
 
 struct App {
     key: [u8; 16],
-    auth: Auth,
+    auth: Arc<Auth>,
     leases: Arc<Leases>,
     upstream: Arc<Upstream>,
+    fallback: Fallback,
+    api_prefix: String,
 }
 
 pub fn router(config: &Config, upstream: Upstream) -> Router {
     let app = App {
         key: config.secret.key,
-        auth: Auth::new(config.boot.clone(), config.secret.bridge_key.clone()),
+        auth: Arc::new(Auth::new(
+            config.boot.clone(),
+            config.secret.bridge_key.clone(),
+        )),
         leases: Arc::default(),
         upstream: Arc::new(upstream),
+        fallback: Fallback::new(config.fallback.clone()),
+        api_prefix: config.api_prefix.clone(),
     };
-    // 以 `any(not_found)` 打底：axum 默认会在方法不匹配时附带 Allow 头，暴露接口的存在。
-    let hidden = || any(not_found);
-    Router::new()
+    // 以 `any(fallback)` 打底：axum 默认会在方法不匹配时返回 405，暴露接口的存在。
+    let hidden = || any(fallback);
+    let prefix = &config.api_prefix;
+    let mut router = Router::new()
         .route("/", hidden().get(index))
-        .route("/health", any(health))
         .route(
-            "/api/v1/session",
-            hidden().post(create_session).delete(delete_session),
+            &format!("{prefix}/bootstrap"),
+            hidden().post(bootstrap).delete(delete_session),
         )
-        .route("/api/v1/ws", hidden().get(open_lane))
-        .fallback(not_found)
-        .layer(DefaultBodyLimit::max(1024))
-        .with_state(Arc::new(app))
+        .route(&format!("{prefix}/stream"), hidden().get(open_link));
+    if config.legacy_api {
+        router = router
+            .route(
+                "/api/v1/session",
+                hidden().post(create_session).delete(delete_session),
+            )
+            .route("/api/v1/ws", hidden().get(open_lane));
+    }
+    router.fallback(fallback).with_state(Arc::new(app))
 }
 
-async fn not_found() -> StatusCode {
-    StatusCode::NOT_FOUND
+/// 健康检查，在单独的端口上提供。
+pub fn health_router() -> Router {
+    let headers = [(CONTENT_TYPE, "application/json; charset=utf-8")];
+    Router::new().route("/health", get((headers, "{\"ok\":true}")))
 }
 
-async fn health() -> impl IntoResponse {
-    (
-        [(CONTENT_TYPE, "application/json; charset=utf-8")],
-        "{\"ok\":true}",
-    )
+async fn fallback(State(app): State<Arc<App>>, request: Request) -> Response {
+    app.fallback.respond(request).await
 }
 
-/// 带有效 `bridge` 签名时返回桥接页面，否则返回占位页面。
-async fn index(
-    State(app): State<Arc<App>>,
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
-) -> Response {
-    let host = bridge_host(&headers).filter(|host| {
-        method == Method::GET
-            && uri
+/// 带有效 `bridge` 签名时返回桥接页面。
+async fn index(State(app): State<Arc<App>>, request: Request) -> Response {
+    let host = bridge_host(request.headers()).filter(|host| {
+        request.method() == Method::GET
+            && request
+                .uri()
                 .query()
                 .and_then(|query| query.strip_prefix("bridge="))
                 .is_some_and(|signature| app.auth.verify_bridge(signature, host))
     });
     let Some(host) = host else {
-        return ([(CONTENT_TYPE, HTML)], PLACEHOLDER).into_response();
+        // query 也原样转发：无效的 `bridge` 与其他任意参数得到相同的处理。
+        return app.fallback.respond(request).await;
     };
-    let page = page::render(&host, &app.auth.issue(TokenKind::Bootstrap, now()));
+    let token = app.auth.issue(TokenKind::Bootstrap, now());
+    let page = page::render(&host, &app.api_prefix, &token);
     let headers = [
-        (CONTENT_TYPE, HTML),
+        (CONTENT_TYPE, "text/html; charset=utf-8"),
         (CONTENT_SECURITY_POLICY, &page.csp),
         (CACHE_CONTROL, "no-store"),
         (REFERRER_POLICY, "no-referrer"),
@@ -104,92 +115,162 @@ async fn index(
     (headers, permissions, page.body).into_response()
 }
 
-async fn create_session(
+/// 桥接页面创建 session：请求正文是 HELLO 和 PAD 帧，响应正文是 WELCOME、TOKEN 和 PAD 帧。
+async fn bootstrap(State(app): State<Arc<App>>, request: Request) -> Response {
+    const MAX_BODY: usize = HELLO.len() + frame::HEADER_LEN + frame::MAX_PADDING;
+    let is_hello = |body: Bytes| {
+        body.starts_with(&HELLO)
+            && frame::parse(body.slice(HELLO.len()..))
+                .is_ok_and(|mut frames| frames.all(|frame| matches!(frame, Ok((_, Frame::Pad)))))
+    };
+    let token = match issue_session(&app, request, MAX_BODY, is_hello).await {
+        Ok(token) => token,
+        Err(response) => return response,
+    };
+    let mut body = BytesMut::new();
+    frame::append(&mut body, frame::WELCOME, 0, &[]);
+    frame::append(&mut body, frame::TOKEN, 0, token.as_bytes());
+    (BINARY_HEADERS, frame::pad(body.freeze())).into_response()
+}
+
+/// Worker 版的创建 session 接口，正文没有填充，令牌在响应头中。
+async fn create_session(State(app): State<Arc<App>>, request: Request) -> Response {
+    let is_hello = |body: Bytes| body[..] == HELLO;
+    let token = match issue_session(&app, request, HELLO.len(), is_hello).await {
+        Ok(token) => token,
+        Err(response) => return response,
+    };
+    let headers = [
+        ("x-session-token", token.as_str()),
+        ("x-carrier-mode", "websocket-lanes"),
+    ];
+    let welcome = frame::encode(frame::WELCOME, 0, &[]);
+    (BINARY_HEADERS, headers, welcome).into_response()
+}
+
+/// 校验创建 session 的请求并签发令牌；不符合要求时返回伪装站点的响应。
+async fn issue_session(
+    app: &App,
+    request: Request,
+    max_body: usize,
+    is_hello: impl FnOnce(Bytes) -> bool,
+) -> Result<String, Response> {
+    let now = now();
+    let headers = request.headers();
+    let binary = header(headers, CONTENT_TYPE)
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case(OCTET_STREAM));
+    let authorized = bearer(headers).is_some_and(|value| app.auth.may_create_session(value, now));
+    // 先鉴权再读取正文，未授权的请求才能连同正文完整转发。
+    if !binary || !authorized {
+        return Err(app.fallback.respond(request).await);
+    }
+    let (mut parts, body) = request.into_parts();
+    if !to_bytes(body, max_body).await.is_ok_and(is_hello) {
+        parts.headers.remove(CONTENT_LENGTH);
+        let request = Request::from_parts(parts, Body::empty());
+        return Err(app.fallback.respond(request).await);
+    }
+    Ok(app.auth.issue(TokenKind::Session, now))
+}
+
+async fn delete_session(State(app): State<Arc<App>>, request: Request) -> Response {
+    let now = now();
+    let session =
+        bearer(request.headers()).and_then(|token| app.auth.verify(TokenKind::Session, token, now));
+    let Some(session) = session else {
+        return app.fallback.respond(request).await;
+    };
+    app.leases.delete(session, now);
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// 桥接页面打开一条多路复用连接。
+async fn open_link(
     State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    body: Result<Bytes, BytesRejection>,
+    upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+    request: Request,
 ) -> Response {
     let now = now();
-    let binary = header(&headers, CONTENT_TYPE).is_some_and(|value| {
-        value
-            .trim()
-            .eq_ignore_ascii_case("application/octet-stream")
-    });
-    let authorized = bearer(&headers).is_some_and(|value| app.auth.may_create_session(value, now));
-    if !binary || !authorized || !body.is_ok_and(|body| body[..] == HELLO) {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let token = app.auth.issue(TokenKind::Session, now);
-    (
-        [
-            (CONTENT_TYPE, "application/octet-stream"),
-            (CACHE_CONTROL, "no-store"),
-        ],
-        [
-            ("x-session-token", token.as_str()),
-            ("x-carrier-mode", "websocket-lanes"),
-        ],
-        frame::encode(frame::WELCOME, 0, &[]),
-    )
-        .into_response()
-}
-
-async fn delete_session(State(app): State<Arc<App>>, headers: HeaderMap) -> StatusCode {
-    let now = now();
-    let session = bearer(&headers)
-        .and_then(|token| Some((token, app.auth.verify(TokenKind::Session, token, now)?)));
-    let Some((token, expires)) = session else {
-        return StatusCode::NOT_FOUND;
+    let session = link_token(request.headers())
+        .filter(|_| same_origin(request.headers()))
+        .and_then(|token| app.auth.verify(TokenKind::Session, token, now));
+    let (Ok(upgrade), Some(session)) = (upgrade, session) else {
+        return app.fallback.respond(request).await;
     };
-    app.leases.delete(token, expires, now);
-    StatusCode::NO_CONTENT
+    let guard = match app.leases.open_link(session, now) {
+        Ok(guard) => guard,
+        Err(rejection) => return rejected(rejection),
+    };
+    let (key, upstream, auth) = (app.key, app.upstream.clone(), app.auth.clone());
+    accept(upgrade, LINK_PROTOCOL)
+        .on_upgrade(move |socket| link::run(socket, key, upstream, auth, guard))
 }
 
+/// Worker 版的接口，每条 lane 使用一个 WebSocket。
 async fn open_lane(
     State(app): State<Arc<App>>,
-    headers: HeaderMap,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+    request: Request,
 ) -> Response {
     let now = now();
-    let Ok(upgrade) = upgrade else {
-        return StatusCode::NOT_FOUND.into_response();
+    let lane = lane_request(request.headers())
+        .filter(|_| same_origin(request.headers()))
+        .and_then(|(protocol, token, sid)| {
+            let session = app.auth.verify(TokenKind::Session, token, now)?;
+            Some((protocol, session, sid))
+        });
+    let (Ok(upgrade), Some((protocol, session, sid))) = (upgrade, lane) else {
+        return app.fallback.respond(request).await;
     };
-    if headers.contains_key(ORIGIN) && header(&headers, ORIGIN) != origin(&headers).as_deref() {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let request = lane_request(&headers).and_then(|(protocol, token, sid)| {
-        let expires = app.auth.verify(TokenKind::Session, token, now)?;
-        Some((protocol, token, sid, expires))
-    });
-    let Some((protocol, token, sid, expires)) = request else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let guard = match app.leases.open(token, expires, sid, now) {
+    let guard = match app.leases.open_lane(session, sid, now) {
         Ok(guard) => guard,
-        Err(Rejection::Full) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        Err(Rejection::Conflict) => return StatusCode::CONFLICT.into_response(),
+        Err(rejection) => return rejected(rejection),
     };
     let (key, upstream) = (app.key, app.upstream.clone());
+    accept(upgrade, protocol)
+        .on_upgrade(move |socket| session::run(socket, sid, key, upstream, guard))
+}
+
+fn accept(upgrade: WebSocketUpgrade, protocol: &str) -> WebSocketUpgrade {
     upgrade
         .protocols([protocol.to_owned()])
         .max_message_size(frame::MAX_MESSAGE)
         .max_frame_size(frame::MAX_MESSAGE)
         .read_buffer_size(READ_BUFFER)
-        .on_upgrade(move |socket| session::run(socket, key, upstream, guard))
 }
 
-/// 从唯一的子协议 `tproxy-lane-v1.<token>.<sid>` 中取出 lane 参数。
-fn lane_request(headers: &HeaderMap) -> Option<(&str, &str, u32)> {
-    let mut offers = headers
+/// 只有持有效令牌的客户端才会得到这些状态码。
+fn rejected(rejection: Rejection) -> Response {
+    match rejection {
+        Rejection::Full => StatusCode::SERVICE_UNAVAILABLE,
+        Rejection::Conflict => StatusCode::CONFLICT,
+    }
+    .into_response()
+}
+
+fn protocol_offers(headers: &HeaderMap) -> Vec<&str> {
+    headers
         .get_all(SEC_WEBSOCKET_PROTOCOL)
         .iter()
         .flat_map(|value| value.to_str().unwrap_or_default().split(','))
         .map(str::trim)
-        .filter(|offer| !offer.is_empty());
-    let protocol = offers.next()?;
-    if offers.next().is_some() {
-        return None;
+        .filter(|offer| !offer.is_empty())
+        .collect()
+}
+
+/// 浏览器不能给 WebSocket 请求加自定义头，因此令牌作为第二个子协议传递；服务器只选择第一个。
+fn link_token(headers: &HeaderMap) -> Option<&str> {
+    match protocol_offers(headers)[..] {
+        [LINK_PROTOCOL, token] => Some(token),
+        _ => None,
     }
+}
+
+/// 从唯一的子协议 `tproxy-lane-v1.<token>.<sid>` 中取出 lane 参数。
+fn lane_request(headers: &HeaderMap) -> Option<(&str, &str, u32)> {
+    let [protocol] = protocol_offers(headers)[..] else {
+        return None;
+    };
     let mut parts = protocol.split('.');
     let (kind, token, sid) = (parts.next()?, parts.next()?, parts.next()?);
     if kind != LANE_PROTOCOL || parts.next().is_some() {
@@ -200,7 +281,7 @@ fn lane_request(headers: &HeaderMap) -> Option<(&str, &str, u32)> {
     canonical.then_some((protocol, token, sid))
 }
 
-fn header(headers: &HeaderMap, name: axum::http::HeaderName) -> Option<&str> {
+fn header(headers: &HeaderMap, name: HeaderName) -> Option<&str> {
     headers.get(name)?.to_str().ok()
 }
 
@@ -208,6 +289,11 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
     header(headers, AUTHORIZATION)?
         .strip_prefix("Bearer ")
         .filter(|token| !token.is_empty() && !token.contains(char::is_whitespace))
+}
+
+/// 浏览器请求的来源必须是本站；非浏览器客户端没有 Origin 头。
+fn same_origin(headers: &HeaderMap) -> bool {
+    !headers.contains_key(ORIGIN) || header(headers, ORIGIN) == origin(headers).as_deref()
 }
 
 /// 浏览器看到的来源。TLS 由反向代理终止，因此总是 `https`。
@@ -241,7 +327,7 @@ fn bridge_host(headers: &HeaderMap) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn headers(name: axum::http::HeaderName, value: &str) -> HeaderMap {
+    fn headers(name: HeaderName, value: &str) -> HeaderMap {
         HeaderMap::from_iter([(name, value.parse().unwrap())])
     }
 
@@ -266,6 +352,18 @@ mod tests {
             assert_eq!(host(bad), None, "{bad}");
         }
         assert_eq!(host(&format!("{}.com", "a".repeat(64))), None);
+    }
+
+    #[test]
+    fn parses_link_protocol() {
+        let parse = |value: &str| {
+            let headers = headers(SEC_WEBSOCKET_PROTOCOL, value);
+            link_token(&headers).map(str::to_owned)
+        };
+        assert_eq!(parse("events.v1, token").as_deref(), Some("token"));
+        for bad in ["", "events.v1", "token, events.v1", "events.v1, a, b"] {
+            assert_eq!(parse(bad), None, "{bad}");
+        }
     }
 
     #[test]

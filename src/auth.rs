@@ -7,7 +7,8 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
-const BODY_LEN: usize = 16;
+const ID_LEN: usize = 12;
+const BODY_LEN: usize = 4 + ID_LEN;
 const TOKEN_LEN: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,9 +30,23 @@ impl TokenKind {
     fn lifetime(self) -> Duration {
         match self {
             Self::Bootstrap => Duration::from_secs(2 * 60),
-            Self::Session => Duration::from_secs(5 * 60),
+            Self::Session => SESSION_LIFETIME,
         }
     }
+}
+
+/// session 令牌的有效期。桥接页面有连接时会不断收到新令牌，见 `link`。
+pub(crate) const SESSION_LIFETIME: Duration = Duration::from_secs(5 * 60);
+
+/// 令牌中的随机数。续期得到的令牌与原令牌编号相同，属于同一个 session。
+pub type TokenId = [u8; ID_LEN];
+
+/// 通过校验的令牌。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Claims {
+    pub id: TokenId,
+    /// 到期时间（Unix 秒）。
+    pub expires: u32,
 }
 
 /// 当前 Unix 时间。
@@ -41,7 +56,7 @@ pub fn now() -> Duration {
         .unwrap_or_default()
 }
 
-/// 令牌格式：4 字节到期时间（秒，大端）+ 12 字节随机数 + 16 字节 HMAC，base64url 编码。
+/// 令牌格式：4 字节到期时间（秒，大端）+ 12 字节编号 + 16 字节 HMAC，base64url 编码。
 pub struct Auth {
     boot: String,
     bridge_key: Vec<u8>,
@@ -53,22 +68,34 @@ impl Auth {
     }
 
     pub fn issue(&self, kind: TokenKind, now: Duration) -> String {
+        self.sign(kind, crate::random(), now)
+    }
+
+    /// 为已有的 session 签发有效期重新计算的令牌。
+    pub fn renew(&self, session: TokenId, now: Duration) -> String {
+        self.sign(TokenKind::Session, session, now)
+    }
+
+    fn sign(&self, kind: TokenKind, id: TokenId, now: Duration) -> String {
         let expires = (now + kind.lifetime()).as_millis().div_ceil(1000) as u32;
         let mut token = [0; TOKEN_LEN];
         token[..4].copy_from_slice(&expires.to_be_bytes());
-        token[4..BODY_LEN].copy_from_slice(&crate::random::<12>());
+        token[4..BODY_LEN].copy_from_slice(&id);
         let tag = self.tag(kind, &token[..BODY_LEN]);
         token[BODY_LEN..].copy_from_slice(&tag);
         URL_SAFE_NO_PAD.encode(token)
     }
 
-    /// 校验令牌，成功时返回到期时间（Unix 秒）。
-    pub fn verify(&self, kind: TokenKind, token: &str, now: Duration) -> Option<u32> {
+    pub fn verify(&self, kind: TokenKind, token: &str, now: Duration) -> Option<Claims> {
         let raw: [u8; TOKEN_LEN] = URL_SAFE_NO_PAD.decode(token).ok()?.try_into().ok()?;
         let (body, tag) = raw.split_at(BODY_LEN);
-        let expires = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+        let (expires, id) = body.split_at(4);
+        let claims = Claims {
+            id: id.try_into().ok()?,
+            expires: u32::from_be_bytes(expires.try_into().ok()?),
+        };
         let valid: bool = self.tag(kind, body).as_slice().ct_eq(tag).into();
-        (valid && u64::from(expires) > now.as_secs()).then_some(expires)
+        (valid && u64::from(claims.expires) > now.as_secs()).then_some(claims)
     }
 
     /// 创建 session 时，既接受页面中的 bootstrap 令牌，也接受 `BOOT` 本身。
@@ -114,7 +141,7 @@ mod tests {
         let token = auth.issue(TokenKind::Session, NOW);
         assert_eq!(token.len(), 43);
 
-        let expires = auth.verify(TokenKind::Session, &token, NOW).unwrap();
+        let Claims { id, expires } = auth.verify(TokenKind::Session, &token, NOW).unwrap();
         assert_eq!(expires, 1_800_000_301);
         let at = |secs: u32| Duration::from_secs(secs.into());
         assert!(
@@ -125,6 +152,11 @@ mod tests {
             auth.verify(TokenKind::Session, &token, at(expires))
                 .is_none()
         );
+
+        let renewed = auth.renew(id, at(expires - 1));
+        let claims = auth.verify(TokenKind::Session, &renewed, at(expires));
+        let expires = expires - 1 + 300;
+        assert_eq!(claims, Some(Claims { id, expires }));
     }
 
     #[test]

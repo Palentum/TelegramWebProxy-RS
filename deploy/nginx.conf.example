@@ -1,17 +1,50 @@
-# 放入 /etc/nginx/conf.d/，并替换域名和证书路径。
+# 放入 /etc/nginx/conf.d/，并替换域名、证书路径和网站目录。
+#
+# 需要 nginx 1.25.1 或更新版本。更早的版本请删除 `http2 on;`，把 `listen … ssl;` 改为
+# `listen … ssl http2;`；早于 1.19.4 的版本不支持 ssl_reject_handshake。
+#
+# 域名会随证书公开（证书透明度日志），不要包含 tg、proxy、vpn 等字样。
+
 map $http_upgrade $connection_upgrade {
     default upgrade;
     ''      '';
 }
 
+# 用 IP 或其他域名访问时拒绝握手，否则扫描 IP 就能从证书中得到域名。
+# 如果提示 duplicate default server，请删除其他配置中 443 端口的 default_server。
+server {
+    listen 443 ssl default_server;
+    listen [::]:443 ssl default_server;
+    ssl_reject_handshake on;
+    ssl_protocols TLSv1.2 TLSv1.3;
+}
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name www.example.com;
+    server_tokens off;
+    access_log off;
+    # 使用 $host 而不是 $server_name，以免用 IP 访问时跳转到真实域名
+    return 301 https://$host$request_uri;
+}
+
 server {
     listen 443 ssl;
     listen [::]:443 ssl;
-    server_name proxy.example.com;
+    http2 on;
+    server_name www.example.com;
+    server_tokens off;
 
-    ssl_certificate     /etc/letsencrypt/live/proxy.example.com/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/proxy.example.com/privkey.pem;
+    ssl_certificate     /etc/letsencrypt/live/www.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/www.example.com/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
 
+    # 请求地址中带有 bridge 签名，不能写入日志；错误日志在 error 级别也会记录地址
+    access_log off;
+    error_log  /var/log/nginx/error.log crit;
+
+    # 不要在这里单独屏蔽某个路径：nginx 自带的错误页与网站的不同，反而会暴露它
     location / {
         proxy_pass http://127.0.0.1:8080;
         proxy_http_version 1.1;
@@ -19,6 +52,21 @@ server {
         proxy_set_header Host $host;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $connection_upgrade;
+        proxy_read_timeout 180s;
         proxy_buffering off;
     }
+}
+
+# 伪装网站，对应 FALLBACK_UPSTREAM。只监听本机，由 telegram-webproxy 把请求转发过来。
+# 目录中应有完整的网站，至少包括 index.html、404.html、favicon.ico 和 robots.txt。
+server {
+    listen 127.0.0.1:8081;
+    server_tokens off;
+    access_log off;
+    error_log  /var/log/nginx/error.log crit;
+
+    root /var/www/site;
+    error_page 404 /404.html;
+    # 否则访问目录时会跳转到带 8081 端口的地址
+    absolute_redirect off;
 }

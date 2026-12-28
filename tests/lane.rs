@@ -1,8 +1,11 @@
 //! 用假的 Telegram 网关验证 lane 的转发、流控和关闭语义。
+//!
+//! 这里使用 Worker 版接口，每条 lane 一个 WebSocket；多路复用的测试在子模块 `link` 中。
 
-use std::time::Duration;
+use std::{collections::VecDeque, time::Duration};
 
-use bytes::{Bytes, BytesMut};
+use axum::serve::ListenerExt;
+use bytes::{Buf, Bytes, BytesMut};
 use ctr::cipher::StreamCipher;
 use futures_util::{SinkExt, StreamExt};
 use telegram_webproxy::{
@@ -15,10 +18,10 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::mpsc,
-    time::timeout,
+    time::{Instant, sleep, timeout},
 };
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, accept_hdr_async, connect_async,
+    MaybeTlsStream, WebSocketStream, accept_hdr_async, connect_async_with_config,
     tungstenite::{
         Error, Message,
         client::IntoClientRequest,
@@ -26,6 +29,9 @@ use tokio_tungstenite::{
         protocol::frame::coding::CloseCode,
     },
 };
+
+#[path = "lane/link.rs"]
+mod link;
 
 const SECRET: &str = "00112233445566778899aabbccddeeff";
 const BOOT: &str = "test-boot";
@@ -101,6 +107,7 @@ impl Proxy {
         let (sender, gateways) = mpsc::unbounded_channel();
         tokio::spawn(async move {
             while let Ok((stream, _)) = upstream.accept().await {
+                stream.set_nodelay(true).unwrap();
                 let _ = sender.send(stream);
             }
         });
@@ -109,9 +116,14 @@ impl Proxy {
             secret: Secret::parse(SECRET).unwrap(),
             boot: BOOT.into(),
             listen: "127.0.0.1:0".parse().unwrap(),
+            fallback: None,
+            health_listen: None,
+            api_prefix: "/events".into(),
+            legacy_api: true,
         };
         let listener = TcpListener::bind(config.listen).await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
+        let listener = listener.tap_io(|stream| stream.set_nodelay(true).unwrap());
         let router = http::router(&config, Upstream::fixed(url));
         tokio::spawn(async move { axum::serve(listener, router).await });
         Self { address, gateways }
@@ -168,10 +180,14 @@ impl Proxy {
         if let Some(origin) = origin {
             headers.insert("origin", origin.parse().unwrap());
         }
-        match soon(connect_async(request)).await {
+        match soon(connect_async_with_config(request, None, true)).await {
             Ok((socket, response)) => {
                 assert_eq!(response.headers()["sec-websocket-protocol"], protocol);
-                Ok(Client { socket, sid })
+                Ok(Client {
+                    socket,
+                    sid,
+                    frames: VecDeque::new(),
+                })
             }
             Err(Error::Http(response)) => Err(response.status().as_u16()),
             Err(error) => panic!("{error}"),
@@ -186,6 +202,8 @@ impl Proxy {
 struct Client {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
     sid: u32,
+    /// 已收到但还没有由 `event` 返回的帧。
+    frames: VecDeque<(u8, Bytes)>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -214,18 +232,45 @@ impl Client {
         ciphers
     }
 
-    async fn event(&mut self) -> Event {
+    /// 接收一条消息中的所有帧；连接关闭时返回关闭码。
+    async fn message(&mut self) -> Result<Vec<(u8, Bytes)>, CloseCode> {
         loop {
             match soon(self.socket.next()).await.expect("连接已断开").unwrap() {
                 Message::Binary(mut data) => {
-                    let payload = data.split_off(frame::HEADER_LEN);
-                    assert_eq!(data[4..], (payload.len() as u32).to_be_bytes());
-                    assert_eq!(data[1..4], self.sid.to_be_bytes()[1..]);
-                    return Event::Frame(data[0], payload);
+                    let mut frames = Vec::new();
+                    while !data.is_empty() {
+                        let head = data.get_u32();
+                        assert_eq!(head & 0xff_ffff, self.sid);
+                        let size = data.get_u32() as usize;
+                        frames.push(((head >> 24) as u8, data.split_to(size)));
+                    }
+                    assert!(!frames.is_empty());
+                    return Ok(frames);
                 }
-                Message::Close(close) => return Event::Closed(close.unwrap().code),
+                Message::Close(close) => return Err(close.unwrap().code),
                 Message::Ping(_) | Message::Pong(_) => {}
                 other => panic!("意外的消息 {other:?}"),
+            }
+        }
+    }
+
+    async fn event(&mut self) -> Event {
+        if self.frames.is_empty() {
+            match self.message().await {
+                Ok(frames) => self.frames.extend(frames),
+                Err(code) => return Event::Closed(code),
+            }
+        }
+        let (kind, payload) = self.frames.pop_front().unwrap();
+        Event::Frame(kind, payload)
+    }
+
+    /// 下一个窗口帧以外的事件。
+    async fn event_after_windows(&mut self) -> Event {
+        loop {
+            match self.event().await {
+                Event::Frame(frame::WINDOW, _) => {}
+                other => return other,
             }
         }
     }
@@ -234,9 +279,8 @@ impl Client {
     async fn receive(&mut self, ciphers: &mut Ciphers, size: usize) -> Vec<u8> {
         let mut out = BytesMut::new();
         while out.len() < size {
-            match self.event().await {
+            match self.event_after_windows().await {
                 Event::Frame(frame::DATA, data) => out.extend_from_slice(&data),
-                Event::Frame(frame::WINDOW, _) => {}
                 other => panic!("意外的事件 {other:?}"),
             }
         }
@@ -247,9 +291,14 @@ impl Client {
 
     /// 确认短时间内没有下行数据。
     async fn assert_quiet(&mut self) {
-        let wait = async { while matches!(self.event().await, Event::Frame(frame::WINDOW, _)) {} };
-        assert!(timeout(Duration::from_millis(200), wait).await.is_err());
+        let wait = timeout(Duration::from_millis(200), self.event_after_windows());
+        assert!(wait.await.is_err());
     }
+}
+
+/// WINDOW 帧返还的字节数。
+fn credit_of(payload: &[u8]) -> usize {
+    u32::from_be_bytes(payload.try_into().unwrap()) as usize
 }
 
 fn pattern(size: usize) -> Vec<u8> {
@@ -320,7 +369,7 @@ async fn check_forwarding(mode: Mode, dc: u8, media: bool) {
         }
         match client.event().await {
             Event::Frame(frame::WINDOW, value) => {
-                credit += u32::from_be_bytes(value[..].try_into().unwrap()) as usize;
+                credit += credit_of(&value);
             }
             Event::Frame(frame::DATA, data) => {
                 client.grant(data.len()).await;
@@ -378,6 +427,115 @@ async fn blocked_upload_does_not_stall_download() {
         client.grant(part.len()).await;
     }
     drop(sender.await.unwrap());
+}
+
+/// 连续的上行小包不会各自引出一个 WINDOW 帧，但额度最终会全部返还。
+#[tokio::test]
+async fn batches_window_credit() {
+    const PACKETS: usize = 50;
+    let mut proxy = Proxy::start().await;
+    let mut client = proxy.client().await;
+    let mut ciphers = client.open(PADDED, SECRET).await;
+    let mut gateway = proxy.gateway().await;
+
+    let packet = packet(Mode::Padded, &pattern(100));
+    for _ in 0..PACKETS {
+        let mut data = packet.clone();
+        ciphers.encrypt.apply_keystream(&mut data);
+        client.send(frame::DATA, &data).await;
+        assert!(gateway.receive().await == packet);
+    }
+    let expected = mtproto::HEADER_LEN + PACKETS * packet.len();
+    let (mut credit, mut count) = (0, 0);
+    while credit < expected {
+        match client.event().await {
+            Event::Frame(frame::WINDOW, value) => credit += credit_of(&value),
+            other => panic!("意外的事件 {other:?}"),
+        }
+        count += 1;
+    }
+    assert_eq!(credit, expected);
+    assert!(count <= PACKETS / 5, "{count}");
+}
+
+/// 大量上行时，额度累计到上限就返还，不等延迟到期。
+#[tokio::test]
+async fn returns_credit_early_when_large() {
+    let mut proxy = Proxy::start().await;
+    let mut client = proxy.client().await;
+    let mut ciphers = client.open(PADDED, SECRET).await;
+    let mut gateway = proxy.gateway().await;
+
+    let packet = packet(Mode::Padded, &pattern(128 * 1024));
+    let mut data = packet.clone();
+    ciphers.encrypt.apply_keystream(&mut data);
+
+    // 运行时始终有任务可执行，暂停的时钟就不会自动推进，延迟永远不会到期。
+    tokio::time::pause();
+    let started = std::time::Instant::now();
+    let busy = async {
+        while started.elapsed() < SOON {
+            tokio::task::yield_now().await;
+        }
+    };
+    let exchange = async {
+        client.send(frame::DATA, &data).await;
+        assert!(gateway.receive().await == packet);
+        client.event().await
+    };
+    tokio::select! {
+        event = exchange => assert!(matches!(event, Event::Frame(frame::WINDOW, _)), "{event:?}"),
+        () = busy => panic!("额度没有提前返还"),
+    }
+}
+
+#[tokio::test]
+async fn piggybacks_credit_on_data() {
+    let mut proxy = Proxy::start().await;
+    let mut client = proxy.client().await;
+    let mut ciphers = client.open(PADDED, SECRET).await;
+    let mut gateway = proxy.gateway().await;
+
+    let packet = packet(Mode::Padded, &pattern(100));
+    let mut data = packet.clone();
+    ciphers.encrypt.apply_keystream(&mut data);
+    client.send(frame::DATA, &data).await;
+    gateway.receive().await;
+    gateway.send(b"reply").await;
+
+    let frames = client.message().await.unwrap();
+    let [(frame::WINDOW, credit), (frame::DATA, reply)] = &frames[..] else {
+        panic!("意外的帧 {frames:?}");
+    };
+    assert_eq!(credit_of(credit), mtproto::HEADER_LEN + packet.len());
+    let mut reply = reply.to_vec();
+    ciphers.decrypt.apply_keystream(&mut reply);
+    assert_eq!(reply, b"reply");
+}
+
+#[tokio::test]
+async fn varies_download_frame_size() {
+    let mut proxy = Proxy::start().await;
+    let mut client = proxy.client().await;
+    client.open(PADDED, SECRET).await;
+    let mut gateway = proxy.gateway().await;
+
+    let total = 2_000_000;
+    gateway.send(&pattern(total)).await;
+    let mut sizes = Vec::new();
+    while sizes.iter().sum::<usize>() < total {
+        match client.event_after_windows().await {
+            Event::Frame(frame::DATA, data) => sizes.push(data.len()),
+            other => panic!("意外的事件 {other:?}"),
+        }
+    }
+    // 最后一帧是余数，可能更短。
+    sizes.pop();
+    let range = 16 * 1024..=64 * 1024;
+    assert!(sizes.iter().all(|size| range.contains(size)), "{sizes:?}");
+    sizes.sort();
+    sizes.dedup();
+    assert!(sizes.len() > 10, "{sizes:?}");
 }
 
 #[tokio::test]
@@ -462,9 +620,13 @@ async fn closes_stream_on_invalid_handshake_or_packet() {
     let mut empty_packet = [0; 4];
     ciphers.encrypt.apply_keystream(&mut empty_packet);
     client.send(frame::DATA, &empty_packet).await;
-    let credit = Bytes::copy_from_slice(&64u32.to_be_bytes());
-    assert_eq!(client.event().await, Event::Frame(frame::WINDOW, credit));
-    assert_eq!([client.event().await, client.event().await], closed);
+    assert_eq!(
+        [
+            client.event_after_windows().await,
+            client.event_after_windows().await
+        ],
+        closed
+    );
 }
 
 #[tokio::test]
@@ -476,12 +638,10 @@ async fn client_close_ends_upstream() {
     client.open(PADDED, SECRET).await;
     let mut gateway = proxy.gateway().await;
     client.send(frame::CLOSE, b"").await;
-    loop {
-        match client.event().await {
-            Event::Frame(frame::WINDOW, _) => {}
-            other => break assert_eq!(other, Event::Closed(CloseCode::Normal)),
-        }
-    }
+    assert_eq!(
+        client.event_after_windows().await,
+        Event::Closed(CloseCode::Normal)
+    );
     assert!(!matches!(
         soon(gateway.socket.next()).await,
         Some(Ok(Message::Binary(_)))
@@ -504,12 +664,10 @@ async fn delete_closes_active_lanes() {
     let _gateway = proxy.gateway().await;
 
     assert!(proxy.delete(&token).await.starts_with("HTTP/1.1 204"));
-    loop {
-        match client.event().await {
-            Event::Frame(frame::WINDOW, _) => {}
-            other => break assert_eq!(other, Event::Closed(CloseCode::Normal)),
-        }
-    }
+    assert_eq!(
+        client.event_after_windows().await,
+        Event::Closed(CloseCode::Normal)
+    );
     assert_eq!(proxy.connect(&token, 2, None).await.err(), Some(409));
     assert!(proxy.delete("invalid").await.starts_with("HTTP/1.1 404"));
 }
@@ -554,7 +712,20 @@ async fn wrong_method_looks_like_missing_page() {
     }
 }
 
-/// 时间由测试控制，不需要真实等待。
+/// 暂停时钟，由测试运行时自动推进，不需要真实等待。
+///
+/// 自动推进会直接跳到下一个定时器，不等套接字事件；因此用小步定时器限制每次跳跃的幅度，
+/// 并在每一步留出少量真实时间，让内核送达数据。
+fn pause_time() {
+    tokio::time::pause();
+    tokio::spawn(async {
+        loop {
+            sleep(Duration::from_millis(200)).await;
+            std::thread::sleep(Duration::from_micros(50));
+        }
+    });
+}
+
 #[tokio::test]
 async fn pings_clients_and_drops_idle_ones() {
     let proxy = Proxy::start().await;
@@ -562,20 +733,68 @@ async fn pings_clients_and_drops_idle_ones() {
     let mut alive = proxy.connect(&token, 1, None).await.unwrap();
     let mut stalled = proxy.connect(&token, 2, None).await.unwrap();
 
-    tokio::time::pause();
-    let mut pings = 0;
+    pause_time();
+    let mut last = Instant::now();
+    let (mut gaps, mut sizes) = (Vec::new(), Vec::new());
     // 读取时 tungstenite 会自动回复 pong；`stalled` 不读取，因此不回复。
-    let _ = timeout(Duration::from_secs(301), async {
+    let _ = timeout(Duration::from_secs(1000), async {
         while let Some(message) = alive.socket.next().await {
-            assert!(matches!(message, Ok(Message::Ping(_))), "{message:?}");
-            pings += 1;
+            let Ok(Message::Ping(payload)) = message else {
+                panic!("意外的消息 {message:?}");
+            };
+            gaps.push(last.elapsed().as_secs_f32());
+            sizes.push(payload.len());
+            last = Instant::now();
         }
     })
     .await;
     tokio::time::resume();
-    assert_eq!(pings, 10);
+    // 间隔在 25 到 55 秒之间变化，允许少量误差。
+    assert!(gaps.len() >= 17, "{gaps:?}");
+    assert!(
+        gaps.iter().all(|gap| (24.0..=56.0).contains(gap)),
+        "{gaps:?}"
+    );
+    let spread = |values: &[f32]| {
+        values.iter().copied().fold(f32::MIN, f32::max)
+            - values.iter().copied().fold(f32::MAX, f32::min)
+    };
+    assert!(spread(&gaps) > 2.0, "{gaps:?}");
+    assert!(sizes.iter().all(|size| *size <= 64), "{sizes:?}");
+    sizes.dedup();
+    assert!(sizes.len() > 1, "{sizes:?}");
 
     // 服务端已断开 `stalled`；读完积压的 ping 后，连接应当结束而不是继续等待。
     alive.send(frame::OPEN, b"").await;
     soon(async { while let Some(Ok(_)) = stalled.socket.next().await {} }).await;
+}
+
+#[tokio::test]
+async fn active_clients_are_not_pinged() {
+    let proxy = Proxy::start().await;
+    let mut client = proxy.client().await;
+    client.send(frame::OPEN, b"").await;
+
+    pause_time();
+    for _ in 0..30 {
+        client.grant(1).await;
+        let message = timeout(Duration::from_secs(10), client.socket.next()).await;
+        assert!(message.is_err(), "{message:?}");
+    }
+}
+
+/// 只有下行数据时仍要发送 ping，否则收不到 pong，会误判客户端断线。
+#[tokio::test]
+async fn download_only_lane_stays_alive() {
+    let mut proxy = Proxy::start().await;
+    let mut client = proxy.client().await;
+    let mut ciphers = client.open(PADDED, SECRET).await;
+    let mut gateway = proxy.gateway().await;
+
+    pause_time();
+    for _ in 0..100 {
+        sleep(Duration::from_secs(4)).await;
+        gateway.send(b"x").await;
+        assert_eq!(client.receive(&mut ciphers, 1).await, b"x");
+    }
 }

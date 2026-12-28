@@ -8,7 +8,7 @@ ExecStart=/usr/local/bin/telegram-webproxy
 EnvironmentFile=/etc/telegram-webproxy.env
 Restart=always
 RestartSec=2
-# 每条 lane 占用两个套接字
+# 每条流占用一个到 Telegram 的套接字，另有各客户端的连接
 LimitNOFILE=65536
 
 DynamicUser=yes

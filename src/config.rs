@@ -2,9 +2,11 @@
 
 use std::net::SocketAddr;
 
-use anyhow::{Context, bail};
+use anyhow::{Context, bail, ensure};
+use axum::http::{Uri, uri::Authority};
 
 const DEFAULT_LISTEN: &str = "127.0.0.1:8080";
+const DEFAULT_API_PREFIX: &str = "/events";
 
 /// MTProto 代理密钥。
 #[derive(Clone)]
@@ -49,6 +51,14 @@ pub struct Config {
     pub secret: Secret,
     pub boot: String,
     pub listen: SocketAddr,
+    /// 伪装站点的地址，不属于代理的请求都转发到这里。
+    pub fallback: Option<Authority>,
+    /// 健康检查的监听地址。它不在主端口上提供，以免被外网探测到。
+    pub health_listen: Option<SocketAddr>,
+    /// 桥接页面所用接口的路径前缀，以 `/` 开头，末尾没有 `/`。
+    pub api_prefix: String,
+    /// 是否同时提供 Worker 版的 `/api/v1/*` 接口。
+    pub legacy_api: bool,
 }
 
 impl Config {
@@ -62,15 +72,68 @@ impl Config {
                 .map(|value| value.trim().to_owned())
                 .filter(|value| !value.is_empty())
         };
+        let address = |name: &str, value: String| {
+            value
+                .parse::<SocketAddr>()
+                .with_context(|| format!("{name} 不是有效的 IP:端口：{value}"))
+        };
         let listen = get("LISTEN").unwrap_or_else(|| DEFAULT_LISTEN.to_owned());
+        let listen = address("LISTEN", listen)?;
+        let fallback = get("FALLBACK_UPSTREAM")
+            .map(|value| {
+                parse_site(&value).with_context(|| format!("FALLBACK_UPSTREAM 无效：{value}"))
+            })
+            .transpose()?;
+        if fallback
+            .as_ref()
+            .is_some_and(|site| site.as_str() == listen.to_string())
+        {
+            bail!("FALLBACK_UPSTREAM 不能指向 LISTEN 自身");
+        }
         Ok(Self {
             secret: Secret::parse(&get("SECRET").context("缺少环境变量 SECRET")?)?,
             boot: get("BOOT").context("缺少环境变量 BOOT")?,
-            listen: listen
-                .parse()
-                .with_context(|| format!("LISTEN 不是有效的 IP:端口：{listen}"))?,
+            listen,
+            fallback,
+            health_listen: get("HEALTH_LISTEN")
+                .map(|value| address("HEALTH_LISTEN", value))
+                .transpose()?,
+            api_prefix: get("API_PREFIX")
+                .map_or_else(|| Ok(DEFAULT_API_PREFIX.to_owned()), parse_prefix)?,
+            legacy_api: match get("LEGACY_API").as_deref() {
+                None | Some("0") => false,
+                Some("1") => true,
+                Some(value) => bail!("LEGACY_API 只能是 0 或 1：{value}"),
+            },
         })
     }
+}
+
+/// 前缀会原样写进路由和桥接页面的脚本，因此只允许不需要转义的字符。
+fn parse_prefix(value: String) -> anyhow::Result<String> {
+    let valid = value.strip_prefix('/').is_some_and(|path| {
+        path.split('/').all(|segment| {
+            segment.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && segment
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        })
+    });
+    ensure!(
+        valid,
+        "API_PREFIX 应形如 /events，只能包含字母、数字和 - _ .：{value}"
+    );
+    Ok(value)
+}
+
+/// 站点收到的是原始路径，因此地址中不能再带路径。
+fn parse_site(value: &str) -> anyhow::Result<Authority> {
+    let uri: Uri = value.parse()?;
+    ensure!(
+        uri.scheme_str() == Some("http") && uri.path() == "/" && uri.query().is_none(),
+        "格式应为 http://主机:端口"
+    );
+    uri.into_parts().authority.context("缺少主机")
 }
 
 #[cfg(test)]
@@ -117,10 +180,48 @@ mod tests {
         let config = load(&[("SECRET", HEX), ("BOOT", " boot ")]).unwrap();
         assert_eq!(config.boot, "boot");
         assert_eq!(config.listen.to_string(), DEFAULT_LISTEN);
+        assert!(config.fallback.is_none() && config.health_listen.is_none());
 
         assert!(load(&[("SECRET", HEX)]).is_err());
         assert!(load(&[("SECRET", HEX), ("BOOT", "  ")]).is_err());
         assert!(load(&[("BOOT", "boot")]).is_err());
         assert!(load(&[("SECRET", HEX), ("BOOT", "b"), ("LISTEN", "8080")]).is_err());
+
+        let with = |name, value| load(&[("SECRET", HEX), ("BOOT", "b"), (name, value)]);
+        let health = with("HEALTH_LISTEN", "127.0.0.1:9").unwrap().health_listen;
+        assert_eq!(health, Some("127.0.0.1:9".parse().unwrap()));
+        assert!(with("HEALTH_LISTEN", "9").is_err());
+
+        assert_eq!(config.api_prefix, "/events");
+        assert!(!config.legacy_api);
+        for value in ["/a", "/app/live-sync_1.2"] {
+            assert_eq!(with("API_PREFIX", value).unwrap().api_prefix, value);
+        }
+        for bad in [
+            "/", "events", "/a/", "//a", "/a b", "/{a}", "/a\"", "/..", "/a?b",
+        ] {
+            assert!(with("API_PREFIX", bad).is_err(), "{bad}");
+        }
+        assert!(with("LEGACY_API", "1").unwrap().legacy_api);
+        assert!(!with("LEGACY_API", "0").unwrap().legacy_api);
+        assert!(with("LEGACY_API", "yes").is_err());
+
+        for (value, site) in [
+            ("http://127.0.0.1:8081", "127.0.0.1:8081"),
+            ("http://site:80/", "site:80"),
+        ] {
+            let config = with("FALLBACK_UPSTREAM", value).unwrap();
+            assert_eq!(config.fallback.unwrap().as_str(), site);
+        }
+        for bad in [
+            "127.0.0.1:8081",
+            "/var/www",
+            "https://example.com",
+            "http://127.0.0.1:8081/blog",
+            "http://127.0.0.1:8081/?a",
+            &format!("http://{DEFAULT_LISTEN}"),
+        ] {
+            assert!(with("FALLBACK_UPSTREAM", bad).is_err(), "{bad}");
+        }
     }
 }

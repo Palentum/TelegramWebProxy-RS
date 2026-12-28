@@ -2,7 +2,7 @@ use std::io::IsTerminal;
 
 use anyhow::Context;
 use axum::serve::ListenerExt;
-use telegram_webproxy::{config::Config, http, upstream::Upstream};
+use telegram_webproxy::{config::Config, http, server, upstream::Upstream};
 use tokio::{
     net::TcpListener,
     signal::unix::{SignalKind, signal},
@@ -20,20 +20,29 @@ async fn main() -> anyhow::Result<()> {
     let listener = TcpListener::bind(config.listen)
         .await
         .with_context(|| format!("无法监听 {}", config.listen))?;
+    if let Some(address) = config.health_listen {
+        let listener = TcpListener::bind(address)
+            .await
+            .with_context(|| format!("无法监听 {address}"))?;
+        tokio::spawn(async move { axum::serve(listener, http::health_router()).await });
+    }
+    if config.fallback.is_none() {
+        tracing::warn!("没有设置 FALLBACK_UPSTREAM：网站的所有页面都是 404，容易引起怀疑");
+    }
     tracing::info!(listen = %listener.local_addr()?, "服务已启动");
 
     let listener = listener.tap_io(|stream| {
         let _ = stream.set_nodelay(true);
     });
     let mut terminate = signal(SignalKind::terminate())?;
-    axum::serve(listener, http::router(&config, Upstream::telegram()))
-        .with_graceful_shutdown(async move {
-            tokio::select! {
-                _ = terminate.recv() => {}
-                _ = tokio::signal::ctrl_c() => {}
-            }
-            tracing::info!("收到退出信号");
-        })
-        .await?;
+    let shutdown = async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+        tracing::info!("收到退出信号");
+    };
+    let router = http::router(&config, Upstream::telegram());
+    server::serve(listener, router, shutdown).await;
     Ok(())
 }
