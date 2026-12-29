@@ -215,7 +215,7 @@ enum Event {
 impl Client {
     async fn send(&mut self, kind: u8, payload: &[u8]) {
         let frame = frame::encode(kind, self.sid, payload);
-        self.socket.send(Message::Binary(frame)).await.unwrap();
+        self.socket.send(Message::binary(frame)).await.unwrap();
     }
 
     async fn grant(&mut self, credit: usize) {
@@ -542,8 +542,8 @@ async fn varies_download_frame_size() {
 async fn closes_on_protocol_violation() {
     let proxy = Proxy::start().await;
     let token = proxy.session().await;
-    let open = |sid| Message::Binary(frame::encode(frame::OPEN, sid, b""));
-    let data = |sid| Message::Binary(frame::encode(frame::DATA, sid, b"x"));
+    let open = |sid| Message::binary(frame::encode(frame::OPEN, sid, b""));
+    let data = |sid| Message::binary(frame::encode(frame::DATA, sid, b"x"));
     let cases = [
         vec![Message::text("x")],
         vec![Message::binary(Bytes::new())],

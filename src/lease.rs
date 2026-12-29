@@ -15,6 +15,8 @@ const MAX_SESSIONS: usize = 4096;
 const MAX_ACTIVE_LINKS: usize = 16;
 const MAX_ACTIVE_LANES: usize = 128;
 const MAX_LANES: usize = 4096;
+/// 清理到期 session 的间隔。推迟清理只会让记录多保留一会儿，不影响判断结果。
+const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Rejection {
@@ -33,7 +35,13 @@ struct Lease {
 }
 
 #[derive(Default)]
-pub struct Leases(Mutex<HashMap<TokenId, Lease>>);
+struct Table {
+    sessions: HashMap<TokenId, Lease>,
+    last_sweep: Duration,
+}
+
+#[derive(Default)]
+pub struct Leases(Mutex<Table>);
 
 impl Leases {
     /// 登记一条承载多个流的连接。
@@ -61,11 +69,11 @@ impl Leases {
         now: Duration,
         admit: impl FnOnce(&mut Lease) -> bool,
     ) -> Result<Guard, Rejection> {
-        let mut leases = self.lock_and_sweep(now);
-        if leases.len() >= MAX_SESSIONS && !leases.contains_key(&session.id) {
+        let sessions = &mut self.lock_and_sweep(now).sessions;
+        if sessions.len() >= MAX_SESSIONS && !sessions.contains_key(&session.id) {
             return Err(Rejection::Full);
         }
-        let lease = entry(&mut leases, session);
+        let lease = entry(sessions, session);
         if lease.deleted.is_cancelled() || !admit(lease) {
             return Err(Rejection::Conflict);
         }
@@ -79,26 +87,34 @@ impl Leases {
 
     /// 结束 session，断开它的所有连接，并拒绝之后的新连接。
     pub fn delete(&self, session: Claims, now: Duration) {
-        let mut leases = self.lock_and_sweep(now);
-        let lease = entry(&mut leases, session);
+        let sessions = &mut self.lock_and_sweep(now).sessions;
+        let lease = entry(sessions, session);
         lease.deleted.cancel();
         // 续期过的令牌可能比 `session` 更晚到期，记录要保留到它们全部失效。
         lease.expires = (now + SESSION_LIFETIME).as_secs() as u32 + 1;
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<TokenId, Lease>> {
+    fn lock(&self) -> MutexGuard<'_, Table> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn lock_and_sweep(&self, now: Duration) -> MutexGuard<'_, HashMap<TokenId, Lease>> {
-        let mut leases = self.lock();
-        leases.retain(|_, lease| lease.active > 0 || u64::from(lease.expires) > now.as_secs());
-        leases
+    /// 清理要遍历所有 session，因此只在间隔已到或名额用完时进行。
+    fn lock_and_sweep(&self, now: Duration) -> MutexGuard<'_, Table> {
+        let mut table = self.lock();
+        // 系统时间可能被往回调，因此比较差的绝对值。
+        let due = now.abs_diff(table.last_sweep) >= SWEEP_INTERVAL;
+        if due || table.sessions.len() >= MAX_SESSIONS {
+            table.last_sweep = now;
+            table
+                .sessions
+                .retain(|_, lease| lease.active > 0 || u64::from(lease.expires) > now.as_secs());
+        }
+        table
     }
 }
 
-fn entry(leases: &mut HashMap<TokenId, Lease>, session: Claims) -> &mut Lease {
-    leases.entry(session.id).or_insert_with(|| Lease {
+fn entry(sessions: &mut HashMap<TokenId, Lease>, session: Claims) -> &mut Lease {
+    sessions.entry(session.id).or_insert_with(|| Lease {
         expires: session.expires,
         active: 0,
         used: HashSet::new(),
@@ -126,7 +142,7 @@ impl Guard {
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        if let Some(lease) = self.leases.lock().get_mut(&self.session) {
+        if let Some(lease) = self.leases.lock().sessions.get_mut(&self.session) {
             lease.active -= 1;
         }
     }
@@ -187,8 +203,23 @@ mod tests {
 
         // 到期后清理空闲 session，仍有连接的 session 保留。
         assert!(leases.open_link(new, Duration::from_secs(200)).is_ok());
-        assert_eq!(leases.lock().len(), 2);
+        assert_eq!(leases.lock().sessions.len(), 2);
         drop(guard);
+    }
+
+    #[test]
+    fn sweeps_periodically() {
+        let leases = Arc::new(Leases::default());
+        let open = |id, now| drop(leases.open_link(session(id, 110), now).ok().unwrap());
+        let count = || leases.lock().sessions.len();
+        open(1, NOW);
+        open(2, NOW + SWEEP_INTERVAL - Duration::from_secs(1));
+        assert_eq!(count(), 2);
+        open(3, NOW + SWEEP_INTERVAL);
+        assert_eq!(count(), 1);
+        // 时间被往回调之后仍会清理。
+        open(4, Duration::from_secs(10));
+        assert_eq!(leases.lock().last_sweep, Duration::from_secs(10));
     }
 
     #[tokio::test]

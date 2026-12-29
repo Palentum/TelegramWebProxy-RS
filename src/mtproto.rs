@@ -7,6 +7,9 @@ use sha2::{Digest, Sha256};
 
 pub const HEADER_LEN: usize = 64;
 const MAX_PACKET: usize = 8 * 1024 * 1024;
+/// 按包长预留缓冲的上限。包长由客户端声明，不能只凭 4 字节的长度就分配 `MAX_PACKET`；
+/// 官方客户端上传文件时每个包约 512 KiB。
+const MAX_RESERVE: usize = 1024 * 1024;
 const DATA_CENTERS: u16 = 5;
 
 pub type Cipher = ctr::Ctr128BE<aes::Aes256>;
@@ -156,7 +159,13 @@ impl Packets {
             "传输包长度无效：{payload}"
         );
         let total = header + payload;
-        Ok((self.buffer.len() >= total).then(|| self.buffer.split_to(total)))
+        if self.buffer.len() < total {
+            // 一次分配到位，避免收齐之前反复扩容和拷贝。
+            let missing = total.min(MAX_RESERVE).saturating_sub(self.buffer.len());
+            self.buffer.reserve(missing);
+            return Ok(None);
+        }
+        Ok(Some(self.buffer.split_to(total)))
     }
 }
 
@@ -253,5 +262,20 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn reserves_space_for_announced_packet() {
+        let capacity = |len: usize| {
+            let mut packets = Packets::new(Mode::Padded);
+            packets
+                .buffer
+                .extend_from_slice(&(len as u32).to_le_bytes());
+            assert!(packets.next_packet().unwrap().is_none());
+            packets.buffer.capacity()
+        };
+        assert!((500_004..MAX_RESERVE).contains(&capacity(500_000)));
+        // 声明的长度再大，也只预留到上限。
+        assert!((MAX_RESERVE..2 * MAX_RESERVE).contains(&capacity(MAX_PACKET)));
     }
 }

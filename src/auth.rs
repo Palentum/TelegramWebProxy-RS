@@ -7,9 +7,13 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
+type HmacSha256 = Hmac<Sha256>;
+
 const ID_LEN: usize = 12;
 const BODY_LEN: usize = 4 + ID_LEN;
 const TOKEN_LEN: usize = 32;
+/// bridge 签名（完整的 HMAC-SHA256）编码后的长度。
+const SIGNATURE_LEN: usize = 43;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TokenKind {
@@ -20,13 +24,6 @@ pub enum TokenKind {
 }
 
 impl TokenKind {
-    fn label(self) -> &'static [u8] {
-        match self {
-            Self::Bootstrap => b"bootstrap\n",
-            Self::Session => b"session\n",
-        }
-    }
-
     fn lifetime(self) -> Duration {
         match self {
             Self::Bootstrap => Duration::from_secs(2 * 60),
@@ -59,12 +56,20 @@ pub fn now() -> Duration {
 /// 令牌格式：4 字节到期时间（秒，大端）+ 12 字节编号 + 16 字节 HMAC，base64url 编码。
 pub struct Auth {
     boot: String,
-    bridge_key: Vec<u8>,
+    // 以下是已经输入密钥和固定前缀的 HMAC 状态，每次使用时复制一份。
+    bootstrap: HmacSha256,
+    session: HmacSha256,
+    bridge: HmacSha256,
 }
 
 impl Auth {
-    pub fn new(boot: String, bridge_key: Vec<u8>) -> Self {
-        Self { boot, bridge_key }
+    pub fn new(boot: String, bridge_key: &[u8]) -> Self {
+        Self {
+            bootstrap: hmac(boot.as_bytes(), b"bootstrap\n"),
+            session: hmac(boot.as_bytes(), b"session\n"),
+            bridge: hmac(bridge_key, b"tdesktop-web-proxy-bridge-v1\n"),
+            boot,
+        }
     }
 
     pub fn issue(&self, kind: TokenKind, now: Duration) -> String {
@@ -87,7 +92,12 @@ impl Auth {
     }
 
     pub fn verify(&self, kind: TokenKind, token: &str, now: Duration) -> Option<Claims> {
-        let raw: [u8; TOKEN_LEN] = URL_SAFE_NO_PAD.decode(token).ok()?.try_into().ok()?;
+        let mut raw = [0; TOKEN_LEN];
+        // 过长的令牌放不进 `raw`，会返回错误。
+        let len = URL_SAFE_NO_PAD.decode_slice(token, &mut raw).ok()?;
+        if len != TOKEN_LEN {
+            return None;
+        }
         let (body, tag) = raw.split_at(BODY_LEN);
         let (expires, id) = body.split_at(4);
         let claims = Claims {
@@ -106,23 +116,36 @@ impl Auth {
 
     /// 校验 `/?bridge=…` 链接中与域名绑定的签名。
     pub fn verify_bridge(&self, signature: &str, host: &str) -> bool {
-        let message = format!("tdesktop-web-proxy-bridge-v1\n{host}");
-        let expected = URL_SAFE_NO_PAD.encode(hmac(&self.bridge_key, &[message.as_bytes()]));
-        signature.as_bytes().ct_eq(expected.as_bytes()).into()
+        let mut expected = [0; SIGNATURE_LEN];
+        URL_SAFE_NO_PAD
+            .encode_slice(finish(&self.bridge, host.as_bytes()), &mut expected)
+            .expect("长度固定");
+        signature.as_bytes().ct_eq(&expected).into()
     }
 
     fn tag(&self, kind: TokenKind, body: &[u8]) -> [u8; TOKEN_LEN - BODY_LEN] {
-        let full = hmac(self.boot.as_bytes(), &[kind.label(), body]);
+        let mac = match kind {
+            TokenKind::Bootstrap => &self.bootstrap,
+            TokenKind::Session => &self.session,
+        };
+        let full = finish(mac, body);
         full[..TOKEN_LEN - BODY_LEN].try_into().expect("长度固定")
     }
 }
 
-fn hmac(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
-    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC 接受任意长度的密钥");
-    for part in parts {
-        mac.update(part);
-    }
-    mac.finalize().into_bytes().into()
+fn hmac(key: &[u8], prefix: &[u8]) -> HmacSha256 {
+    HmacSha256::new_from_slice(key)
+        .expect("HMAC 接受任意长度的密钥")
+        .chain_update(prefix)
+}
+
+/// 在 `mac` 的副本上输入剩余的消息，得到结果。
+fn finish(mac: &HmacSha256, message: &[u8]) -> [u8; 32] {
+    mac.clone()
+        .chain_update(message)
+        .finalize()
+        .into_bytes()
+        .into()
 }
 
 #[cfg(test)]
@@ -132,7 +155,7 @@ mod tests {
     const NOW: Duration = Duration::from_millis(1_800_000_000_500);
 
     fn auth() -> Auth {
-        Auth::new("boot-value".into(), vec![1; 16])
+        Auth::new("boot-value".into(), &[1; 16])
     }
 
     #[test]
@@ -159,12 +182,28 @@ mod tests {
         assert_eq!(claims, Some(Claims { id, expires }));
     }
 
+    /// 期望值由其他 HMAC 实现算出：格式改变会使已签发的令牌和 bridge 链接失效。
+    #[test]
+    fn known_signatures() {
+        let auth = auth();
+        let id = std::array::from_fn(|i| i as u8);
+        let token = "a0nTLQABAgMEBQYHCAkKC24pV_dzI8inNgZGf1MxSFg";
+        assert_eq!(auth.renew(id, NOW), token);
+
+        let signature = "QPtPaeaiWGWr9obBgy0gfS98WlJf6NRTzVg-Qi8D-kQ";
+        assert!(auth.verify_bridge(signature, "a.example"));
+        assert!(!auth.verify_bridge(signature, "b.example"));
+        assert!(!auth.verify_bridge(&signature[..42], "a.example"));
+        assert!(!auth.verify_bridge(&format!("{signature}="), "a.example"));
+        assert!(!auth.verify_bridge("", "a.example"));
+    }
+
     #[test]
     fn rejects_forged_tokens() {
         let auth = auth();
         let token = auth.issue(TokenKind::Session, NOW);
         assert!(auth.verify(TokenKind::Bootstrap, &token, NOW).is_none());
-        let other = Auth::new("other".into(), vec![1; 16]);
+        let other = Auth::new("other".into(), &[1; 16]);
         assert!(other.verify(TokenKind::Session, &token, NOW).is_none());
 
         let mut raw = URL_SAFE_NO_PAD.decode(&token).unwrap();

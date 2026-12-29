@@ -2,14 +2,18 @@
 //!
 //! 代理接口鉴权失败时也走这里，因此探测者看到的始终是同一个网站。
 
-use std::time::Duration;
+use std::{
+    pin::Pin,
+    task::{self, Poll},
+    time::Duration,
+};
 
 use anyhow::Context;
 use axum::{
-    body::Body,
+    body::{Body, Bytes},
     extract::Request,
     http::{
-        HeaderMap, HeaderName, StatusCode, Uri, Version,
+        HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, Version,
         header::{
             CONNECTION, CONTENT_TYPE, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, TE, TRAILER,
             TRANSFER_ENCODING, UPGRADE, X_CONTENT_TYPE_OPTIONS,
@@ -18,6 +22,7 @@ use axum::{
     },
     response::{IntoResponse, Response},
 };
+use hyper::body::{Body as HttpBody, Frame, Incoming};
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::TokioExecutor,
@@ -36,7 +41,8 @@ impl Fallback {
         let mut connector = HttpConnector::new();
         connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
         connector.set_nodelay(true);
-        // 站点就在本机，每次新建连接即可，不必处理空闲连接被对方关闭的竞争。
+        // 站点就在本机，每次新建连接即可。复用连接能省一些 CPU，但有的站点不事先声明就断开
+        // 空闲连接，恰好此时发出的请求会得到 502，与直接访问站点不同。
         let client = Client::builder(TokioExecutor::new())
             .pool_max_idle_per_host(0)
             .http1_preserve_header_case(true)
@@ -68,14 +74,31 @@ impl Fallback {
             .path_and_query(path.clone())
             .build()?;
         parts.version = Version::HTTP_11;
-        parts.headers = end_to_end(&parts.headers);
+        parts.headers = end_to_end(parts.headers);
         let request = Request::from_parts(parts, body);
 
-        let mut response = self.client.request(request).await?;
-        *response.version_mut() = Version::HTTP_11;
-        *response.headers_mut() = end_to_end(response.headers());
-        // 转成长度未知的流，否则 axum 会给 HEAD、304 等没有正文的响应补上 Content-Length: 0。
-        Ok(response.map(|body| Body::from_stream(Body::new(body).into_data_stream())))
+        let (mut parts, body) = self.client.request(request).await?.into_parts();
+        parts.version = Version::HTTP_11;
+        parts.headers = end_to_end(parts.headers);
+        Ok(Response::from_parts(parts, Body::new(Relayed(body))))
+    }
+}
+
+/// 转发的响应正文。
+///
+/// 不提供 `size_hint` 和 `is_end_stream`，即长度未知：否则 axum 和 hyper 会给 HEAD、304
+/// 等没有正文的响应补上 `Content-Length: 0`。
+struct Relayed(Incoming);
+
+impl HttpBody for Relayed {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut task::Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+        Pin::new(&mut self.0).poll_frame(cx)
     }
 }
 
@@ -93,13 +116,8 @@ fn not_found() -> Response {
 }
 
 /// 去掉只对单段连接有效的头。重新收集而不是逐个删除，因为 `HeaderMap::remove` 会打乱顺序。
-fn end_to_end(headers: &HeaderMap) -> HeaderMap {
-    let listed: Vec<_> = headers
-        .get_all(CONNECTION)
-        .iter()
-        .flat_map(|value| value.to_str().unwrap_or_default().split(','))
-        .map(|name| name.trim().to_ascii_lowercase())
-        .collect();
+fn end_to_end(headers: HeaderMap) -> HeaderMap {
+    let connection: Vec<HeaderValue> = headers.get_all(CONNECTION).iter().cloned().collect();
     let single_hop = |name: &HeaderName| {
         [
             CONNECTION,
@@ -112,13 +130,23 @@ fn end_to_end(headers: &HeaderMap) -> HeaderMap {
         ]
         .contains(name)
             || matches!(name.as_str(), "keep-alive" | "proxy-connection")
-            || listed.iter().any(|listed| listed == name.as_str())
+            || connection
+                .iter()
+                .flat_map(|value| value.to_str().unwrap_or_default().split(','))
+                .any(|listed| listed.trim().eq_ignore_ascii_case(name.as_str()))
     };
-    headers
-        .iter()
-        .filter(|(name, _)| !single_hop(name))
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect()
+    let mut kept = HeaderMap::with_capacity(headers.keys_len());
+    let mut current = None;
+    for (name, value) in headers {
+        // 同名的头只有第一个带有名称。
+        if let Some(name) = name {
+            current = (!single_hop(&name)).then_some(name);
+        }
+        if let Some(name) = &current {
+            kept.append(name, value);
+        }
+    }
+    kept
 }
 
 #[cfg(test)]
@@ -141,7 +169,7 @@ mod tests {
         .map(|(name, value)| (HeaderName::from_static(name), value.parse().unwrap()))
         .into_iter()
         .collect();
-        let kept = end_to_end(&headers);
+        let kept = end_to_end(headers);
         let kept: Vec<_> = kept
             .iter()
             .map(|(name, value)| (name.as_str(), value.to_str().unwrap()))

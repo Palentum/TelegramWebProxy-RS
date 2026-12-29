@@ -230,6 +230,28 @@ async fn relays_messages_verbatim() {
     }
 }
 
+/// 分块响应末尾的 trailer 只对单段连接有效，去掉后响应仍要正常结束。
+#[tokio::test]
+async fn drops_trailers() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert!(stream.read(&mut [0; 4096]).await.unwrap() > 0);
+        let response = "HTTP/1.1 200 OK\r\nTrailer: X-Sum\r\nTransfer-Encoding: chunked\r\n\r\n\
+                        2\r\nhi\r\n0\r\nX-Sum: 1\r\n\r\n";
+        stream.write_all(response.as_bytes()).await.unwrap();
+        pending::<()>().await;
+    });
+    let proxy = proxy(Some(&address)).await;
+    let response = send(&proxy, "GET /", &["TE: trailers"], "").await;
+    assert!(
+        response.ends_with("\r\n\r\n2\r\nhi\r\n0\r\n\r\n"),
+        "{response}"
+    );
+    assert!(!response.contains("X-Sum"), "{response}");
+}
+
 #[tokio::test]
 async fn shutdown_finishes_running_requests() {
     let (started, mut requests) = mpsc::channel(1);

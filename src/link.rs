@@ -6,7 +6,7 @@
 use std::{collections::HashMap, ops::RangeInclusive, panic::resume_unwind, sync::Arc};
 
 use axum::extract::ws::{Message, WebSocket};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures_util::{
     SinkExt, StreamExt,
     stream::{SplitSink, SplitStream},
@@ -21,7 +21,7 @@ use crate::{
     auth::{Auth, now},
     frame::{self, Frame, Violation},
     lease::Guard,
-    session::{self, End, Lane, MAX_PENDING, ping_payload, random_millis},
+    session::{self, End, Lane, MAX_PENDING, Reader, ping_payload, random_millis},
     upstream::Upstream,
 };
 
@@ -64,7 +64,7 @@ pub async fn run(
 struct Link {
     key: [u8; 16],
     upstream: Arc<Upstream>,
-    outgoing: mpsc::Sender<Bytes>,
+    outgoing: mpsc::Sender<BytesMut>,
     lanes: HashMap<u32, Handle>,
     /// 每条 lane 一个任务，结束时返回流编号；随 `Link` 一起取消。
     tasks: JoinSet<u32>,
@@ -79,6 +79,7 @@ struct Handle {
 impl Link {
     /// 读取客户端的帧并分发给各条 lane，直到连接结束。这里同样不能等待上游。
     async fn read_client(&mut self, stream: &mut SplitStream<WebSocket>) -> Result<(), End> {
+        let mut reader = Reader::new(stream);
         loop {
             let message = tokio::select! {
                 Some(result) = self.tasks.join_next_with_id() => {
@@ -94,7 +95,7 @@ impl Link {
                     }
                     continue;
                 }
-                message = session::read_message(stream) => message?,
+                message = reader.next() => message?,
             };
             for frame in frame::parse(message)? {
                 let (sid, frame) = frame?;
@@ -146,7 +147,7 @@ impl Link {
 /// 两者一起发送：页面收到令牌说明下行畅通，服务器收到浏览器自动回复的 pong 说明上行畅通。
 async fn write_client(
     sink: &mut SplitSink<WebSocket, Message>,
-    mut outgoing: mpsc::Receiver<Bytes>,
+    mut outgoing: mpsc::Receiver<BytesMut>,
     new_token: impl Fn() -> String,
 ) -> Result<(), axum::Error> {
     let timer = sleep(random_millis(TOKEN_INTERVAL_MS));
@@ -159,13 +160,15 @@ async fn write_client(
                 if count == 0 {
                     return Ok(());
                 }
-                for message in batch.drain(..) {
-                    sink.feed(Message::Binary(frame::pad(message))).await?;
+                for mut message in batch.drain(..) {
+                    frame::pad(&mut message);
+                    sink.feed(Message::Binary(message.freeze())).await?;
                 }
             }
             () = &mut timer => {
-                let token = frame::encode(frame::TOKEN, 0, new_token().as_bytes());
-                sink.feed(Message::Binary(frame::pad(token))).await?;
+                let mut token = frame::encode(frame::TOKEN, 0, new_token().as_bytes());
+                frame::pad(&mut token);
+                sink.feed(Message::Binary(token.freeze())).await?;
                 sink.feed(Message::Ping(ping_payload())).await?;
                 timer.as_mut().reset(Instant::now() + random_millis(TOKEN_INTERVAL_MS));
             }

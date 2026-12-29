@@ -16,7 +16,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{any, get},
 };
-use bytes::BytesMut;
 
 use crate::{
     auth::{Auth, TokenKind, now},
@@ -48,10 +47,7 @@ struct App {
 pub fn router(config: &Config, upstream: Upstream) -> Router {
     let app = App {
         key: config.secret.key,
-        auth: Arc::new(Auth::new(
-            config.boot.clone(),
-            config.secret.bridge_key.clone(),
-        )),
+        auth: Arc::new(Auth::new(config.boot.clone(), &config.secret.bridge_key)),
         leases: Arc::default(),
         upstream: Arc::new(upstream),
         fallback: Fallback::new(config.fallback.clone()),
@@ -127,10 +123,10 @@ async fn bootstrap(State(app): State<Arc<App>>, request: Request) -> Response {
         Ok(token) => token,
         Err(response) => return response,
     };
-    let mut body = BytesMut::new();
-    frame::append(&mut body, frame::WELCOME, 0, &[]);
+    let mut body = frame::encode(frame::WELCOME, 0, &[]);
     frame::append(&mut body, frame::TOKEN, 0, token.as_bytes());
-    (BINARY_HEADERS, frame::pad(body.freeze())).into_response()
+    frame::pad(&mut body);
+    (BINARY_HEADERS, body).into_response()
 }
 
 /// Worker 版的创建 session 接口，正文没有填充，令牌在响应头中。
@@ -248,29 +244,31 @@ fn rejected(rejection: Rejection) -> Response {
     .into_response()
 }
 
-fn protocol_offers(headers: &HeaderMap) -> Vec<&str> {
+fn protocol_offers(headers: &HeaderMap) -> impl Iterator<Item = &str> {
     headers
         .get_all(SEC_WEBSOCKET_PROTOCOL)
         .iter()
         .flat_map(|value| value.to_str().unwrap_or_default().split(','))
         .map(str::trim)
         .filter(|offer| !offer.is_empty())
-        .collect()
 }
 
 /// 浏览器不能给 WebSocket 请求加自定义头，因此令牌作为第二个子协议传递；服务器只选择第一个。
 fn link_token(headers: &HeaderMap) -> Option<&str> {
-    match protocol_offers(headers)[..] {
-        [LINK_PROTOCOL, token] => Some(token),
-        _ => None,
-    }
+    let mut offers = protocol_offers(headers);
+    let (LINK_PROTOCOL, token) = (offers.next()?, offers.next()?) else {
+        return None;
+    };
+    offers.next().is_none().then_some(token)
 }
 
 /// 从唯一的子协议 `tproxy-lane-v1.<token>.<sid>` 中取出 lane 参数。
 fn lane_request(headers: &HeaderMap) -> Option<(&str, &str, u32)> {
-    let [protocol] = protocol_offers(headers)[..] else {
+    let mut offers = protocol_offers(headers);
+    let protocol = offers.next()?;
+    if offers.next().is_some() {
         return None;
-    };
+    }
     let mut parts = protocol.split('.');
     let (kind, token, sid) = (parts.next()?, parts.next()?, parts.next()?);
     if kind != LANE_PROTOCOL || parts.next().is_some() {
@@ -292,23 +290,22 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 }
 
 /// 浏览器请求的来源必须是本站；非浏览器客户端没有 Origin 头。
+/// TLS 由反向代理终止，因此浏览器看到的来源总是 `https`，并且不带默认端口。
 fn same_origin(headers: &HeaderMap) -> bool {
-    !headers.contains_key(ORIGIN) || header(headers, ORIGIN) == origin(headers).as_deref()
-}
-
-/// 浏览器看到的来源。TLS 由反向代理终止，因此总是 `https`。
-fn origin(headers: &HeaderMap) -> Option<String> {
-    let host = header(headers, HOST)?.to_ascii_lowercase();
-    Some(format!(
-        "https://{}",
-        host.strip_suffix(":443").unwrap_or(&host)
-    ))
+    if !headers.contains_key(ORIGIN) {
+        return true;
+    }
+    let origin = header(headers, ORIGIN).and_then(|origin| origin.strip_prefix("https://"));
+    let host = header(headers, HOST).map(|host| host.strip_suffix(":443").unwrap_or(host));
+    origin
+        .zip(host)
+        .is_some_and(|(origin, host)| origin.eq_ignore_ascii_case(host))
 }
 
 /// 取出 `Host` 中的域名，去掉端口和末尾的点；不是合法域名时返回 `None`。
 fn bridge_host(headers: &HeaderMap) -> Option<String> {
-    let host = header(headers, HOST)?.to_ascii_lowercase();
-    let name = host.split_once(':').map_or(&host[..], |(name, _)| name);
+    let host = header(headers, HOST)?;
+    let name = host.split_once(':').map_or(host, |(name, _)| name);
     let name = name.strip_suffix('.').unwrap_or(name);
     let valid = name.len() <= 253
         && name.contains('.')
@@ -320,11 +317,13 @@ fn bridge_host(headers: &HeaderMap) -> Option<String> {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         });
-    valid.then(|| name.to_owned())
+    valid.then(|| name.to_ascii_lowercase())
 }
 
 #[cfg(test)]
 mod tests {
+    use axum::http::HeaderValue;
+
     use super::*;
 
     fn headers(name: HeaderName, value: &str) -> HeaderMap {
@@ -352,6 +351,35 @@ mod tests {
             assert_eq!(host(bad), None, "{bad}");
         }
         assert_eq!(host(&format!("{}.com", "a".repeat(64))), None);
+    }
+
+    #[test]
+    fn checks_origin() {
+        let check = |host: &str, origin: &str| {
+            let mut headers = headers(HOST, host);
+            headers.insert(ORIGIN, HeaderValue::from_bytes(origin.as_bytes()).unwrap());
+            same_origin(&headers)
+        };
+        assert!(check("a.example", "https://a.example"));
+        assert!(check("A.Example:443", "https://a.example"));
+        assert!(check("a.example:8443", "https://a.example:8443"));
+        for (host, origin) in [
+            ("a.example", "http://a.example"),
+            ("a.example", "https://b.example"),
+            ("a.example", "https://a.example.evil"),
+            ("a.example", "https://a.example:8443"),
+            ("a.example:8443", "https://a.example"),
+            ("a.example", "a.example"),
+            ("a.example", "null"),
+            ("a.example", "https://é.example"),
+            ("a.example", ""),
+        ] {
+            assert!(!check(host, origin), "{host} {origin}");
+        }
+
+        assert!(same_origin(&headers(HOST, "a.example")));
+        assert!(!same_origin(&headers(ORIGIN, "https://a.example")));
+        assert!(!same_origin(&headers(ORIGIN, "https://")));
     }
 
     #[test]

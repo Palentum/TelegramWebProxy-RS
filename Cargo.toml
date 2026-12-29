@@ -17,6 +17,8 @@ getrandom = "0.4"
 hmac = "0.13"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "service", "tokio"] }
+# 与 tungstenite 使用同一版本
+rand = { version = "0.9", default-features = false, features = ["thread_rng"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 sha2 = "0.11"
 subtle = "2"
@@ -27,6 +29,10 @@ tokio-util = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 webpki-roots = "1"
+
+# musl 自带的分配器在多线程下很慢
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = "3"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["io-util", "test-util"] }

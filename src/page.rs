@@ -9,15 +9,37 @@
 //! - `attach`：流优先放到最空闲的连接上；都较忙时才增加连接，并且同一时刻只建立一条。
 //! - `watch`：连接太久没有消息就视为中断。`tick` 用来识别页面被挂起的情况：刚恢复时，
 //!   积压的消息可能还没有处理，不能立即判断。
+//! - `state`：重复的 `connected` 不再上报。`connecting` 则每次都上报：在 Android 上，第一次早于
+//!   初始化消息，客户端可能会忽略。
+//! - `shift`：出队时只移动 `head`，积压较多时才不必每次搬移整个数组。
 //! - `used`：防止旧流迟到的数据进入编号相同的新流，因此只需要记住最近用过的编号。
+
+use std::sync::LazyLock;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
-use crate::{random, random_in};
+use crate::{fill_noise, random, random_in};
 
 const TEMPLATE: &str = include_str!("page.html");
-/// 页面填充的最大字节数（编码前）。
-const MAX_PADDING: usize = 1536;
+/// 模板中被占位符隔开的各段文本。
+static PARTS: LazyLock<[&str; 6]> = LazyLock::new(|| {
+    let mut rest = TEMPLATE;
+    let mut before = |name| {
+        let (part, tail) = rest.split_once(name).expect("模板中的占位符按此顺序排列");
+        rest = tail;
+        part
+    };
+    [
+        before("__NONCE__"),
+        before("__HOST__"),
+        before("__API__"),
+        before("__BOOTSTRAP__"),
+        before("__PADDING__"),
+        rest,
+    ]
+});
+/// 页面填充的最大字符数。
+const MAX_PADDING: usize = 2048;
 
 pub const PERMISSIONS_POLICY: &str = "accelerometer=(), autoplay=(), camera=(), \
     clipboard-read=(), clipboard-write=(), display-capture=(), encrypted-media=(), fullscreen=(), \
@@ -35,15 +57,20 @@ pub struct Page {
 pub fn render(host: &str, api_prefix: &str, token: &str) -> Page {
     let nonce = URL_SAFE_NO_PAD.encode(random::<18>());
     // 页面其余部分长度固定，用一段随机长度的注释改变总长度。
-    let padding = URL_SAFE_NO_PAD.encode(random::<MAX_PADDING>());
-    let padding = &padding[..random_in(0..=padding.len() as u32) as usize];
+    let padding = random_in(0..=MAX_PADDING as u32) as usize;
+    let values = nonce.len() + host.len() + api_prefix.len() + token.len() + padding;
+    // 没有减去占位符的长度，因此容量略有富余，写入时不会扩容。
+    let mut body = String::with_capacity(TEMPLATE.len() + values);
+    let [start, to_host, to_api, to_token, to_padding, end] = *PARTS;
+    for text in [
+        start, &nonce, to_host, host, to_api, api_prefix, to_token, token, to_padding,
+    ] {
+        body.push_str(text);
+    }
+    push_padding(&mut body, padding);
+    body.push_str(end);
     Page {
-        body: TEMPLATE
-            .replace("__NONCE__", &nonce)
-            .replace("__ORIGIN__", &format!("\"https://{host}\""))
-            .replace("__API__", &format!("\"{api_prefix}\""))
-            .replace("__PADDING__", padding)
-            .replace("__BOOTSTRAP__", &format!("\"{token}\"")),
+        body,
         csp: format!(
             "default-src 'none'; base-uri 'none'; child-src 'none'; \
              connect-src 'self' wss://{host}; font-src 'none'; form-action 'none'; \
@@ -55,6 +82,17 @@ pub fn render(host: &str, api_prefix: &str, token: &str) -> Page {
     }
 }
 
+/// 在 `body` 末尾追加 `len` 个随机的 base64url 字符。
+fn push_padding(body: &mut String, len: usize) {
+    let mut bytes = [0; MAX_PADDING / 4 * 3];
+    let bytes = &mut bytes[..(len * 3).div_ceil(4)];
+    fill_noise(bytes);
+    let end = body.len() + len;
+    URL_SAFE_NO_PAD.encode_string(bytes, body);
+    // 编码结果可能比 `len` 多一个字符。
+    body.truncate(end);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -64,10 +102,22 @@ mod tests {
         let page = render("a.example", "/sync", "TOKEN");
         let start = "const origin=\"https://a.example\",api=origin+\"/sync\",boot=\"TOKEN\";";
         assert!(page.body.contains(start));
-        for name in ["NONCE", "ORIGIN", "API", "BOOTSTRAP", "PADDING"] {
+        for name in ["NONCE", "HOST", "API", "BOOTSTRAP", "PADDING"] {
             assert!(!page.body.contains(&format!("__{name}__")), "{name}");
         }
         assert!(page.csp.contains("connect-src 'self' wss://a.example;"));
+    }
+
+    #[test]
+    fn pads_to_exact_length() {
+        for len in (0..=8).chain([MAX_PADDING - 1, MAX_PADDING]) {
+            let mut body = "<!--".to_owned();
+            push_padding(&mut body, len);
+            let padding = body.strip_prefix("<!--").unwrap();
+            assert_eq!(padding.len(), len);
+            let is_base64 = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+            assert!(padding.bytes().all(is_base64), "{padding}");
+        }
     }
 
     #[test]

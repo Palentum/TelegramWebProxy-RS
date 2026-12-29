@@ -3,7 +3,7 @@
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
-use crate::{random, random_in};
+use crate::{fill_noise, random_in};
 
 pub const HEADER_LEN: usize = 8;
 pub const MAX_PAYLOAD: usize = 1024 * 1024;
@@ -39,30 +39,53 @@ pub enum Frame {
     Pad,
 }
 
-pub fn encode(kind: u8, sid: u32, payload: &[u8]) -> Bytes {
-    let mut out = BytesMut::with_capacity(HEADER_LEN + payload.len());
+/// 为 `len` 字节的消息分配空间。短消息另外留出填充的空间，使 `pad` 不需要重新分配。
+pub fn with_capacity(len: usize) -> BytesMut {
+    let padding = if len < PAD_BELOW {
+        HEADER_LEN + MAX_PADDING
+    } else {
+        0
+    };
+    BytesMut::with_capacity(len + padding)
+}
+
+pub fn encode(kind: u8, sid: u32, payload: &[u8]) -> BytesMut {
+    let mut out = with_capacity(HEADER_LEN + payload.len());
     append(&mut out, kind, sid, payload);
-    out.freeze()
+    out
 }
 
 /// 在消息末尾追加一帧；一条消息可以包含多帧。
 pub fn append(out: &mut BytesMut, kind: u8, sid: u32, payload: &[u8]) {
-    debug_assert!(sid <= 0xff_ffff && payload.len() <= MAX_PAYLOAD);
+    append_with(out, kind, sid, |out| out.put_slice(payload));
+}
+
+/// 在消息末尾追加一帧，负载由 `write` 直接写入消息，返回值是负载在消息中的部分。
+pub fn append_with(
+    out: &mut BytesMut,
+    kind: u8,
+    sid: u32,
+    write: impl FnOnce(&mut BytesMut),
+) -> &mut [u8] {
+    debug_assert!(sid <= 0xff_ffff);
     out.put_u32(u32::from(kind) << 24 | sid);
-    out.put_u32(payload.len() as u32);
-    out.put_slice(payload);
+    out.put_u32(0);
+    let start = out.len();
+    write(out);
+    let len = out.len() - start;
+    debug_assert!(len <= MAX_PAYLOAD);
+    out[start - 4..start].copy_from_slice(&(len as u32).to_be_bytes());
+    &mut out[start..]
 }
 
 /// 在短消息末尾追加长度随机的 PAD 帧，使控制帧和握手消息没有固定长度。
-pub fn pad(message: Bytes) -> Bytes {
+pub fn pad(message: &mut BytesMut) {
     if message.len() >= PAD_BELOW {
-        return message;
+        return;
     }
     let size = random_in(0..=MAX_PADDING as u32) as usize;
-    let mut out = BytesMut::with_capacity(message.len() + HEADER_LEN + size);
-    out.put_slice(&message);
-    append(&mut out, PAD, 0, &random::<MAX_PADDING>()[..size]);
-    out.freeze()
+    let padding = append_with(message, PAD, 0, |out| out.put_bytes(0, size));
+    fill_noise(padding);
 }
 
 /// 逐帧解析一条消息，得到每一帧的流编号和内容。
@@ -153,7 +176,8 @@ mod tests {
         let close = encode(CLOSE, 1, b"");
         let mut sizes: Vec<_> = (0..100)
             .map(|_| {
-                let padded = pad(close.clone());
+                let mut padded = close.clone();
+                pad(&mut padded);
                 let frames = parse_all(&padded).unwrap();
                 assert_eq!(frames, [(1, Frame::Close), (0, Frame::Pad)]);
                 padded.len()
@@ -165,7 +189,19 @@ mod tests {
         assert!(sizes[sizes.len() - 1] <= close.len() + HEADER_LEN + MAX_PADDING);
 
         let long = encode(DATA, 1, &[0; PAD_BELOW]);
-        assert_eq!(pad(long.clone()), long);
+        let mut padded = long.clone();
+        pad(&mut padded);
+        assert_eq!(padded, long);
+    }
+
+    #[test]
+    fn pads_without_reallocating() {
+        for payload in [0, PAD_BELOW - HEADER_LEN - 1, PAD_BELOW] {
+            let mut message = encode(DATA, 1, &vec![0; payload]);
+            let start = message.as_ptr();
+            pad(&mut message);
+            assert_eq!(message.as_ptr(), start);
+        }
     }
 
     #[test]
