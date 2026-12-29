@@ -5,7 +5,7 @@ const aNonce=/^#android=([A-Za-z0-9_-]{43})$/.exec(location.hash)?.[1]??'';histo
 const OPEN=1,CLOSE=3,WINDOW=4,PAD=5,TOKEN=6,WELCOME=17;
 const qMax=33554432,iMax=65536,msgMax=2097152,laneMax=8388608,laneItems=16384,lanesMax=128,usedMax=4096;
 const backlog=524288,batchMax=65536,padBelow=1024,padMax=512;
-const random=n=>Math.floor(Math.random()*n),linksMax=2+random(2),linkBusy=4;
+const random=n=>Math.floor(Math.random()*n),linksMax=4+random(2),linkBusy=1;
 const lanes=new Map(),links=new Set(),used=new Set();
 let init=false,closed=false,port=null,token='',started=false,delSent=false,qBytes=0,qItems=0,watch=0,tick=0,shown='';
 const state=st=>{if(!port||closed||(st===shown&&st==='connected'))return;shown=st;port.postMessage({t:'status',state:st});};
@@ -108,9 +108,9 @@ function dial(){
   return link;
 }
 function attach(lane){
-  let link=null,dialing=false;
-  for(const other of links){dialing||=!other.opened;if(!link||other.lanes.size<link.lanes.size)link=other;}
-  if(!link||(link.lanes.size>=linkBusy&&!dialing&&links.size<linksMax))link=dial();
+  let link=null;
+  for(const other of links)if(!link||other.lanes.size<link.lanes.size||(other.lanes.size===link.lanes.size&&other.opened&&!link.opened))link=other;
+  if(!link||(link.lanes.size>=linkBusy&&links.size<linksMax))link=dial();
   lane.link=link;link.lanes.add(lane);
 }
 function pushLane(v){

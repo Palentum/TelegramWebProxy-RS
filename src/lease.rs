@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 use crate::auth::{Claims, SESSION_LIFETIME, TokenId};
 
 const MAX_SESSIONS: usize = 4096;
-/// 桥接页面最多同时使用 3 条连接；网络中断后，旧连接要过一段时间才会被清理，因此留出余量。
+/// 桥接页面最多同时使用 5 条连接；网络中断后，旧连接要过一段时间才会被清理，因此留出余量。
 const MAX_ACTIVE_LINKS: usize = 16;
 const MAX_ACTIVE_LANES: usize = 128;
 const MAX_LANES: usize = 4096;
